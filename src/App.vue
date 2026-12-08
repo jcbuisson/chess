@@ -81,6 +81,8 @@ const isComputing = ref(false)
 const modalMessage = ref(null)
 
 let worker
+let searchTimeout
+const SEARCH_TIME_MS = 3000
 const STORAGE_KEY = 'chess_game_state'
 
 function saveState() {
@@ -142,6 +144,7 @@ function onVisibilityChange() {
 }
 
 function stopComputerMove() {
+   clearTimeout(searchTimeout)
    worker?.terminate()
    worker = undefined
    isComputing.value = false
@@ -153,27 +156,52 @@ function playComputerMove() {
    boardAPI.setConfig({ viewOnly: shouldPlay })
    if (!shouldPlay || document.hidden || worker) return
 
-   const search = new Worker(new URL('./chess.worker.js', import.meta.url), { type: 'module' })
-   worker = search
-   isComputing.value = true
-
-   search.onmessage = ({ data: { bestMoveStr } }) => {
-      if (worker !== search) return
+   const moves = chessPossibleMoves(chess)
+   let bestMove
+   function finishSearch() {
       stopComputerMove()
 
-      const move = chessPossibleMoves(chess).find(move => moveToString(move) === bestMoveStr)
-      if (move && boardAPI.move(bestMoveStr.substring(2))) {
+      const move = bestMove && applyComputerMove(bestMove)
+         ? bestMove
+         : moves.find(candidate => candidate !== bestMove && applyComputerMove(candidate))
+      if (move) {
          chess = moveResultingChess(move)
          saveState()
+      } else {
+         modalMessage.value = 'The computer could not play a move.'
       }
-      boardAPI.setConfig({ viewOnly: chessIsWhiteToPlay(chess) !== isHumanWhite.value })
+      boardAPI.setConfig({ viewOnly: !move || boardAPI.getIsGameOver() })
    }
-   search.onerror = (error) => {
-      if (worker !== search) return
-      stopComputerMove()
+
+   try {
+      const search = new Worker(new URL('./chess.worker.js', import.meta.url), { type: 'module' })
+      worker = search
+      isComputing.value = true
+      search.onmessage = ({ data: { bestMoveStr, done } }) => {
+         if (worker !== search) return
+         if (done) finishSearch()
+         else bestMove = moves.find(move => moveToString(move) === bestMoveStr) ?? bestMove
+      }
+      search.onerror = (error) => {
+         if (worker !== search) return
+         console.error('Failed to compute a move', error)
+         finishSearch()
+      }
+      searchTimeout = setTimeout(finishSearch, SEARCH_TIME_MS)
+      search.postMessage({ fen: chessPrint(chess), depth: depth.value })
+   } catch (error) {
       console.error('Failed to compute a move', error)
+      finishSearch()
    }
-   search.postMessage({ fen: chessPrint(chess), depth: depth.value })
+}
+
+function applyComputerMove(move) {
+   const [piece, notation] = moveToString(move).split(' ')
+   if (notation === 'O-O' || notation === 'O-O-O') return boardAPI.move(notation)
+
+   const [from, to] = notation.split(/[-x]/)
+   const promotion = piece.toLowerCase() === 'p' && /[18]$/.test(to) ? 'q' : undefined
+   return boardAPI.move({ from, to, promotion })
 }
 
 function moveEventToString(moveEvent) {
@@ -217,6 +245,7 @@ function resetGame() {
    chess = createInitialBoard()
    isHumanWhite.value = true
    boardAPI.resetBoard()
+   boardAPI.setConfig({ viewOnly: false })
    saveState()
 }
 
