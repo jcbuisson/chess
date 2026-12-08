@@ -9,7 +9,7 @@
             <button @click="resetGame960" class="px-4 py-1 bg-gray-800 text-white rounded hover:bg-gray-600">
                <span class="text-gray-100 text-sm">960</span>
             </button>
-            <button @click="reverseGame" class="px-4 py-1 bg-gray-800 text-gray-100 rounded hover:bg-gray-600">
+            <button @click="reverseGame" :disabled="isComputing" class="px-4 py-1 bg-gray-800 text-gray-100 rounded hover:bg-gray-600">
                <svg viewBox="0 0 24 24" class="h-È w-6"><path fill="currentColor" :d="mdiToggleSwitch" /></svg>
             </button>
             <a href="https://github.com/jcbuisson/chess" target="_blank" rel="noopener" class="px-2 py-1 text-gray-200 hover:text-white">
@@ -57,12 +57,12 @@
 </template>
 
 <script setup>
-import { ref, onMounted, watch } from 'vue'
-import { mdiReload, mdiRestore, mdiToggleSwitch, mdiToggleSwitchOffOutline, mdiGithub } from '@mdi/js'
+import { ref, onMounted, onUnmounted, watch } from 'vue'
+import { mdiReload, mdiToggleSwitch, mdiGithub } from '@mdi/js'
 import { TheChessboard } from 'vue3-chessboard'
 import 'vue3-chessboard/style.css'
 
-import { createInitialBoard, createInitial960Board, chessToAscii, chessPrint, chessParse,
+import { createInitialBoard, createInitial960Board, chessIsWhiteToPlay, chessPrint, chessParse,
    chessPossibleMoves, moveToString, moveResultingChess } from "/asscript/build/release.js"
 
 import VersionUpdater from "/src/components/VersionUpdater.vue";
@@ -72,37 +72,34 @@ let boardAPI
 
 const boardConfig = {
    fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
-   // fen: 'rnbq1bnr/pp3Qpp/3p4/3Bp3/4P3/8/PPPP1PPP/RNB1K1NR w KQ-- - 0 1',
    coordinates: true,
 }
 
-let moveHistory = []
 const isHumanWhite = ref(true)
 const depth = ref(2)
 const isComputing = ref(false)
 const modalMessage = ref(null)
 
-const worker = new Worker(new URL('./chess.worker.js', import.meta.url), { type: 'module' })
-
-function runAlphabeta(chess) {
-   return new Promise(resolve => {
-      worker.onmessage = ({ data }) => resolve(data.bestMoveStr)
-      worker.postMessage({
-         fen: chessPrint(chess),
-         depth: depth.value,
-      })
-   })
-}
-
+let worker
 const STORAGE_KEY = 'chess_game_state'
 
 function saveState() {
-   localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      fen: chessPrint(chess),
-      moveHistory,
-      isHumanWhite: isHumanWhite.value,
-      depth: depth.value,
-   }))
+   try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+         fen: chessPrint(chess),
+         pgn: boardAPI.getPgn(),
+         isHumanWhite: isHumanWhite.value,
+         depth: depth.value,
+      }))
+   } catch (error) {
+      console.error('Failed to save game state', error)
+   }
+}
+
+function boardFen(engineFen) {
+   const fields = engineFen.split(' ')
+   fields[2] = fields[2].replace(/-/g, '') || '-'
+   return fields.join(' ')
 }
 
 watch(depth, saveState)
@@ -110,25 +107,74 @@ watch(depth, saveState)
 onMounted(() => {
    chess = createInitialBoard()
 
-   const saved = localStorage.getItem(STORAGE_KEY)
-   if (saved) {
-      try {
+   try {
+      const saved = localStorage.getItem(STORAGE_KEY)
+      if (saved) {
          const state = JSON.parse(saved)
+         if (state.pgn) boardAPI.loadPgn(state.pgn)
+         else boardAPI.setPosition(boardFen(state.fen))
+         chess = chessParse(state.fen)
          depth.value = state.depth ?? 2
          isHumanWhite.value = state.isHumanWhite ?? true
-
-         // if (!isHumanWhite.value) boardAPI.toggleOrientation()
          setBoardOrientation(isHumanWhite.value)
-
-         chess = chessParse(state.fen)
-         moveHistory = state.moveHistory ?? []
-      } catch (e) {
-         console.error('Failed to restore game state, starting fresh', e)
-         localStorage.removeItem(STORAGE_KEY)
-         chess = createInitialBoard()
       }
+   } catch (error) {
+      console.error('Failed to restore game state', error)
+      boardAPI.resetBoard()
    }
+
+   document.addEventListener('visibilitychange', onVisibilityChange)
+   window.addEventListener('pagehide', stopComputerMove)
+   window.addEventListener('pageshow', playComputerMove)
+   playComputerMove()
 })
+
+onUnmounted(() => {
+   document.removeEventListener('visibilitychange', onVisibilityChange)
+   window.removeEventListener('pagehide', stopComputerMove)
+   window.removeEventListener('pageshow', playComputerMove)
+   stopComputerMove()
+})
+
+function onVisibilityChange() {
+   if (document.hidden) stopComputerMove()
+   else playComputerMove()
+}
+
+function stopComputerMove() {
+   worker?.terminate()
+   worker = undefined
+   isComputing.value = false
+}
+
+function playComputerMove() {
+   const isComputerTurn = chessIsWhiteToPlay(chess) !== isHumanWhite.value
+   const shouldPlay = isComputerTurn && !boardAPI.getIsGameOver()
+   boardAPI.setConfig({ viewOnly: shouldPlay })
+   if (!shouldPlay || document.hidden || worker) return
+
+   const search = new Worker(new URL('./chess.worker.js', import.meta.url), { type: 'module' })
+   worker = search
+   isComputing.value = true
+
+   search.onmessage = ({ data: { bestMoveStr } }) => {
+      if (worker !== search) return
+      stopComputerMove()
+
+      const move = chessPossibleMoves(chess).find(move => moveToString(move) === bestMoveStr)
+      if (move && boardAPI.move(bestMoveStr.substring(2))) {
+         chess = moveResultingChess(move)
+         saveState()
+      }
+      boardAPI.setConfig({ viewOnly: chessIsWhiteToPlay(chess) !== isHumanWhite.value })
+   }
+   search.onerror = (error) => {
+      if (worker !== search) return
+      stopComputerMove()
+      console.error('Failed to compute a move', error)
+   }
+   search.postMessage({ fen: chessPrint(chess), depth: depth.value })
+}
 
 function moveEventToString(moveEvent) {
    const piece = moveEvent.color === 'w' ? moveEvent.piece.toUpperCase() : moveEvent.piece
@@ -144,40 +190,14 @@ function moveEventToString(moveEvent) {
    return `${piece} ${moveEvent.from}-${moveEvent.to}`
 }
 
-const onMove = async (moveEvent) => {
-   // console.log('moveEvent', moveEvent)
-   moveHistory.push(moveEvent.san)
-   if (moveEvent.color === 'w' && !isHumanWhite.value || moveEvent.color === 'b' && isHumanWhite.value) return; // ignore opponent move events
+function onMove(moveEvent) {
+   if ((moveEvent.color === 'w') !== isHumanWhite.value) return
 
-   const moveNotation = moveEventToString(moveEvent)
-   const myMoves = chessPossibleMoves(chess)
-   for (let i = 0; i < myMoves.length; i++) {
-      // console.log(i, moveToString(myMoves[i]))
-   }
-   // get my move from possible moves
-   const myMove = myMoves.find(move => moveNotation === moveToString(move))
-   chess = moveResultingChess(myMove)
-   console.log('my move', moveNotation, 'chess', chessPrint(chess))
-
-   if (boardAPI.getIsGameOver()) {
-      console.log("GAME IS OVER")
-      return
-   }
-
-   isComputing.value = true
-
-   const bestMoveStr = await runAlphabeta(chess)
-   isComputing.value = false
-
-   const computerMoves = chessPossibleMoves(chess)
-   const bestComputerMove = computerMoves.find(m => moveToString(m) === bestMoveStr)
-   chess = moveResultingChess(bestComputerMove)
-
-   boardAPI.move(bestMoveStr.substring(2))
-   console.log('opponent move', bestMoveStr, 'chess', chessPrint(chess))
-   console.log(chessToAscii(chess))
-
+   const notation = moveEventToString(moveEvent)
+   const move = chessPossibleMoves(chess).find(move => moveToString(move) === notation)
+   chess = moveResultingChess(move)
    saveState()
+   playComputerMove()
 }
 
 const isWhiteOrientation = ref(true)
@@ -192,38 +212,30 @@ function setBoardOrientation(isWhite) {
 }
 
 function resetGame() {
+   stopComputerMove()
    resetBoardOrientation()
    chess = createInitialBoard()
-   moveHistory = []
    isHumanWhite.value = true
    boardAPI.resetBoard()
    saveState()
 }
 
-async function resetGame960() {
+function resetGame960() {
+   stopComputerMove()
    resetBoardOrientation()
    chess = createInitial960Board()
-   moveHistory = []
    isHumanWhite.value = true
-   boardAPI.setPosition(chessPrint(chess))
+   boardAPI.setPosition(boardFen(chessPrint(chess)))
+   boardAPI.setConfig({ viewOnly: false })
    saveState()
 }
 
-async function reverseGame() {
+function reverseGame() {
+   if (boardAPI.getIsGameOver() || chessIsWhiteToPlay(chess) !== isHumanWhite.value) return
    isHumanWhite.value = !isHumanWhite.value
-   // boardAPI.toggleOrientation()
    setBoardOrientation(isHumanWhite.value)
-
-   isComputing.value = true
-   const bestMoveStr = await runAlphabeta(chess)
-   isComputing.value = false
-
-   const moves = chessPossibleMoves(chess, true)
-   const bestMove = moves.find(m => moveToString(m) === bestMoveStr)
-   chess = moveResultingChess(bestMove)
-   boardAPI.move(bestMoveStr.substring(2))
-
    saveState()
+   playComputerMove()
 }
 
 function onCheckmate(isMated) {
